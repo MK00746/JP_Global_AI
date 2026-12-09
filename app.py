@@ -1,115 +1,116 @@
 # updated_app_py.py - JP Global InsectDetect with Professional Sidebar Navigation
-import os, base64, sqlite3, uuid, json
+import os, base64, uuid, json, hashlib, hmac, secrets, requests
+from urllib.parse import quote
 from datetime import datetime, timedelta
 from pathlib import Path
-from flask_cors import CORS
 from flask import Flask, request, redirect, url_for, render_template_string, session, flash, send_from_directory, jsonify
 import pandas as pd
 from werkzeug.security import generate_password_hash, check_password_hash
-from supabase import create_client
+from flask import abort
 
-# Supabase Configuration
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Server-only Supabase access; supports the new opaque secret keys.
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
+if not SUPABASE_KEY.startswith("sb_secret_"):
+    raise RuntimeError("A Supabase secret API key is required")
+
+class DatabaseError(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Database operation failed (HTTP {status})")
+
+def cloud_request(method, path, **kwargs):
+    headers = {"apikey": SUPABASE_KEY}
+    headers.update(kwargs.pop("headers", {}))
+    response = requests.request(method, SUPABASE_URL + path,
+                                headers=headers, timeout=(5, 30),
+                                allow_redirects=False, **kwargs)
+    if not 200 <= response.status_code < 300:
+        raise DatabaseError(response.status_code)
+    return response.json() if response.content else None
+
+def rows(table, **filters):
+    return cloud_request("GET", "/rest/v1/" + table, params=filters) or []
+
+def insert(table, data):
+    return cloud_request("POST", "/rest/v1/" + table, json=data,
+                         headers={"Prefer": "return=representation"})
+
+def update(table, data, **filters):
+    return cloud_request("PATCH", "/rest/v1/" + table, params=filters,
+                         json=data, headers={"Prefer": "return=representation"})
 
 # App Configuration
 APP_ROOT = Path(__file__).parent
 UPLOAD_FOLDER = APP_ROOT / "uploads"
-USERS_DB = APP_ROOT / "users.db"
 UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SESSION_SECRET", "replace_with_random_secret_in_prod")
-CORS(app)
+app.secret_key = os.environ["FLASK_SECRET_KEY"]
+if len(app.secret_key) < 32:
+    raise RuntimeError("FLASK_SECRET_KEY is too short")
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
+
+@app.context_processor
+def csrf_context():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return {"csrf_token": session["csrf_token"]}
+
+@app.before_request
+def verify_csrf():
+    if request.method == "POST" and request.endpoint != "upload_result":
+        expected = session.get("csrf_token", "")
+        actual = request.form.get("csrf_token", "")
+        if not expected or not hmac.compare_digest(expected, actual):
+            abort(400)
+
+@app.after_request
+def no_cache(response):
+    if request.endpoint not in ("static", "serve_static", "favicon"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 from flask import Flask, send_from_directory
 
 
 
-# Database Helper Functions
-def init_users_db():
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE,
-      password_hash TEXT,
-      role TEXT,
-      farmer_id TEXT
-    );
-    """)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS devices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        device_name TEXT,
-        device_key TEXT UNIQUE,
-        farmer_id TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-    """)
-    conn.commit()
-    conn.close()
-
-def create_sample_users():
-    init_users_db()
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    try:
-        cur.execute("INSERT INTO users (username,password_hash,role,farmer_id) VALUES (?,?,?,?)",
-                    ("admin", generate_password_hash("admin123"), "admin", None))
-    except sqlite3.IntegrityError:
-        pass
-    try:
-        cur.execute("INSERT INTO users (username,password_hash,role,farmer_id) VALUES (?,?,?,?)",
-                    ("farmer1", generate_password_hash("pass123"), "farmer", "farmer_001"))
-    except sqlite3.IntegrityError:
-        pass
-    conn.commit()
-    conn.close()
-
+# Persistent user and device authentication
 def get_user(username):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, username, password_hash, role, farmer_id FROM users WHERE username=?", (username,))
-    row = cur.fetchone()
-    conn.close()
-    return row
+    if not username:
+        return None
+    data = rows("pest_users", select="id,username,password_hash,role,farmer_id",
+                username="eq." + username, limit=1)
+    return tuple(data[0][k] for k in ("id", "username", "password_hash", "role", "farmer_id")) if data else None
 
 def get_all_farmers():
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, username, farmer_id FROM users WHERE role='farmer'")
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+    data = rows("pest_users", select="id,username,farmer_id", role="eq.farmer", order="id.asc")
+    return [(r["id"], r["username"], r["farmer_id"]) for r in data]
 
 def create_farmer(username, password, farmer_id):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    try:
-        cur.execute("INSERT INTO users (username,password_hash,role,farmer_id) VALUES (?,?,?,?)",
-                    (username, generate_password_hash(password), "farmer", farmer_id))
-        conn.commit()
-        conn.close()
-        return True
-    except sqlite3.IntegrityError:
-        conn.close()
+    if len(password) < 12:
         return False
+    try:
+        insert("pest_users", {"username": username, "password_hash": generate_password_hash(password),
+                              "role": "farmer", "farmer_id": farmer_id})
+        return True
+    except DatabaseError as exc:
+        if exc.status == 409:
+            return False
+        raise
 
-# Device Management Functions
+def key_hash(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
 def create_device(device_name, farmer_id):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    device_key = uuid.uuid4().hex + uuid.uuid4().hex
-    cur.execute("INSERT INTO devices (device_name, device_key, farmer_id) VALUES (?,?,?)", (device_name, device_key, farmer_id))
-    conn.commit()
-    cur.execute("SELECT id, device_key FROM devices WHERE device_key=?", (device_key,))
-    row = cur.fetchone()
-    conn.close()
-    return {"id": row[0], "device_key": row[1]}
+    if farmer_id not in {r[2] for r in get_all_farmers()}:
+        raise ValueError("Unknown farmer")
+    key = secrets.token_hex(32)
+    data = insert("pest_devices", {"device_name": device_name, "device_key_hash": key_hash(key),
+                                  "farmer_id": farmer_id})
+    return {"id": data[0]["id"], "device_key": key}
 
 import traceback
 
@@ -125,121 +126,79 @@ def internal_error(error):
     print("500 ERROR OCCURRED:")
     print(traceback.format_exc())
     print("="*60)
-    return {"error": "Internal server error", "detail": str(error)}, 500
+    return {"error": "Internal server error"}, 500
+
+def device_tuple(row):
+    return (row["id"], row["device_name"], None, row["farmer_id"], row["created_at"])
+
+DEVICE_COLUMNS = "id,device_name,farmer_id,created_at"
 
 def get_all_devices():
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, device_name, device_key, farmer_id, created_at FROM devices ORDER BY created_at DESC")
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+    return [device_tuple(r) for r in rows("pest_devices", select=DEVICE_COLUMNS, order="created_at.desc")]
 
 def get_farmer_devices(farmer_id):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, device_name, device_key, farmer_id, created_at FROM devices WHERE farmer_id=? ORDER BY created_at DESC", (farmer_id,))
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+    return [device_tuple(r) for r in rows("pest_devices", select=DEVICE_COLUMNS,
+            farmer_id="eq." + farmer_id, order="created_at.desc")]
 
 def get_device_by_key(device_key):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, device_name, device_key, farmer_id FROM devices WHERE device_key=?", (device_key,))
-    row = cur.fetchone()
-    conn.close()
-    return row
+    if not device_key or len(device_key) != 64:
+        return None
+    data = rows("pest_devices", select=DEVICE_COLUMNS,
+                device_key_hash="eq." + key_hash(device_key), limit=1)
+    return device_tuple(data[0]) if data else None
 
 def get_device_by_id(device_id):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT id, device_name, device_key, farmer_id FROM devices WHERE id=?", (device_id,))
-    row = cur.fetchone()
-    conn.close()
-    return row
+    data = rows("pest_devices", select=DEVICE_COLUMNS, id="eq." + str(device_id), limit=1)
+    return device_tuple(data[0]) if data else None
 
 def regenerate_device_key(device_id):
-    conn = sqlite3.connect(USERS_DB)
-    cur = conn.cursor()
-    new_key = uuid.uuid4().hex + uuid.uuid4().hex
-    cur.execute("UPDATE devices SET device_key=? WHERE id=?", (new_key, device_id))
-    conn.commit()
-    conn.close()
-    return new_key
+    key = secrets.token_hex(32)
+    data = update("pest_devices", {"device_key_hash": key_hash(key)}, id="eq." + str(device_id))
+    if not data:
+        raise ValueError("Device not found")
+    return key
 
 # Supabase Data Functions
 def load_records(farmer_id=None, device_id=None):
-    """Load records from Supabase, optionally filtered by farmer_id or device_id"""
-    try:
-        if device_id:
-            res = supabase.table("insect_records").select("*").eq("device_id", str(device_id)).order("timestamp", desc=True).execute()
-        elif farmer_id:
-            res = supabase.table("insect_records").select("*").eq("farmer_id", farmer_id).order("timestamp", desc=True).execute()
-        else:
-            res = supabase.table("insect_records").select("*").order("timestamp", desc=True).execute()
-        return res.data or []
-    except Exception as e:
-        print("Supabase load_records error:", e)
-        return []
+    filters = {"select": "*", "order": "timestamp.desc,id.desc"}
+    if farmer_id is not None:
+        filters["farmer_id"] = "eq." + str(farmer_id)
+    if device_id is not None:
+        filters["device_id"] = "eq." + str(device_id)
+    result = []
+    for offset in range(0, 1000000, 500):
+        batch = rows("insect_records", **filters, limit=500, offset=offset)
+        result.extend(batch)
+        if len(batch) < 500:
+            break
+    return result
 
 def append_record(timestamp, farmer_id, detections_json, image_url, device_id=None):
-    """Append record to Supabase with detections stored as JSON"""
-    try:
-        record = {
-            "timestamp": timestamp,
-            "farmer_id": farmer_id,
-            "detections": detections_json,  # JSON object or string
-            "image_url": image_url
-        }
-        if device_id:
-            record["device_id"] = str(device_id)
-        
-        supabase.table("insect_records").insert(record).execute()
-    except Exception as e:
-        print(f"Error inserting record: {e}")
+    record = {"timestamp": timestamp, "farmer_id": farmer_id,
+              "detections": detections_json, "image_url": image_url}
+    if device_id is not None:
+        record["device_id"] = str(device_id)
+    insert("insect_records", record)
 
-def upload_image_to_supabase(filename: str, data: bytes):
-    """Upload image to Supabase storage"""
-    bucket = "insect-images"
-    file_path = f"insects/{filename}"
-    
-    try:
-        supabase.storage.from_(bucket).upload(file_path, data, {
-            "content-type": "image/jpeg"
-        })
-        public_url = supabase.storage.from_(bucket).get_public_url(file_path)
-        # result of get_public_url has structure {"publicURL": "..."} in some sdk versions; handle both
-        if isinstance(public_url, dict):
-            return public_url.get("publicURL") or public_url.get("public_url") or public_url.get("url")
-        return public_url
-    except Exception as e:
-        print(f"Upload error: {e}")
-        return None
+def public_image_url(filename):
+    return SUPABASE_URL + "/storage/v1/object/public/insect-images/insects/" + quote(filename, safe="")
+
+def upload_image_to_supabase(filename, data):
+    cloud_request("POST", "/storage/v1/object/insect-images/insects/" + quote(filename, safe=""),
+                  data=data, headers={"Content-Type": "image/jpeg", "x-upsert": "false"})
+    return public_image_url(filename)
 
 def list_images_from_supabase():
-    """List all images from Supabase storage"""
-    bucket = "insect-images"
-    try:
-        files = supabase.storage.from_(bucket).list("insects/")
-        image_list = []
-        for file in files:
-            filename = file['name']
-            if filename.lower().endswith(('.jpg', '.jpeg', '.png')):
-                image_url = supabase.storage.from_(bucket).get_public_url(f"insects/{filename}")
-                # normalize structure
-                if isinstance(image_url, dict):
-                    url = image_url.get("publicURL") or image_url.get("public_url") or image_url.get("url")
-                else:
-                    url = image_url
-                image_list.append({
-                    'filename': filename,
-                    'url': url
-                })
-        return image_list
-    except Exception as e:
-        print(f"Error listing images: {e}")
-        return []
+    result = []
+    for offset in range(0, 1000000, 100):
+        batch = cloud_request("POST", "/storage/v1/object/list/insect-images",
+                              json={"prefix": "insects/", "limit": 100, "offset": offset,
+                                    "sortBy": {"column": "name", "order": "asc"}}) or []
+        result.extend({"filename": r["name"], "url": public_image_url(r["name"])}
+                      for r in batch if r["name"].lower().endswith((".jpg", ".jpeg", ".png")))
+        if len(batch) < 100:
+            break
+    return result
 
 # Server-side normalization so templates that expect row.insect and row.count keep working
 def normalize_records(records):
@@ -282,6 +241,7 @@ def normalize_records(records):
 
 # Session Management
 def login_user(username):
+    session.clear()
     session['username'] = username
 
 def current_user():
@@ -294,11 +254,9 @@ def current_user():
     return {"id": row[0], "username": row[1], "role": row[3], "farmer_id": row[4]}
 
 def logout_user():
-    session.pop('username', None)
+    session.clear()
 
-# Initialize Database
-init_users_db()
-create_sample_users()
+# Authentication tables are provisioned separately; never seed default passwords.
 
 # Routes
 @app.route("/")
@@ -518,7 +476,7 @@ def admin_create_farmer():
     if success:
         flash(f"Farmer account created: {username}", "success")
     else:
-        flash("Username already exists", "danger")
+        flash("Username already exists or password is shorter than 12 characters", "danger")
     
     return redirect(url_for("admin_users"))
 
@@ -536,8 +494,7 @@ def admin_create_device():
         return redirect(url_for("admin_devices"))
     
     res = create_device(device_name, farmer_id)
-    flash(f"Device created: {device_name} | Key: {res['device_key']}", "success")
-    return redirect(url_for("admin_devices"))
+    return show_new_device_key(user, res["device_key"])
 
 @app.route("/admin/regenerate_key", methods=["POST"])
 def admin_regenerate_key():
@@ -551,8 +508,13 @@ def admin_regenerate_key():
         return redirect(url_for("admin_devices"))
     
     new_key = regenerate_device_key(device_id)
-    flash(f"Key regenerated. New key: {new_key}", "success")
-    return redirect(url_for("admin_devices"))
+    return show_new_device_key(user, new_key)
+
+def show_new_device_key(user, key):
+    from html_templates import ADMIN_DEVICES_HTML
+    return render_template_string(ADMIN_DEVICES_HTML, username=user["username"],
+                                  devices=get_all_devices(), farmers=get_all_farmers(),
+                                  new_device_key=key)
 
 @app.route("/admin/create_record_for_image", methods=["POST"])
 def admin_create_record_for_image():
@@ -582,7 +544,7 @@ def admin_create_record_for_image():
         append_record(timestamp, farmer_id, detections, image_url)
         flash(f"Record created successfully for {insect}", "success")
     except Exception as e:
-        flash(f"Error creating record: {str(e)}", "danger")
+        flash("Error creating record", "danger")
     
     return redirect(url_for("admin_images"))
 
@@ -659,7 +621,7 @@ def farmer_dataset():
     selected_device = request.args.get("device_id", "")
     
     if selected_device:
-        records = load_records(device_id=selected_device)
+        records = load_records(farmer_id=user['farmer_id'], device_id=selected_device)
     else:
         records = load_records(farmer_id=user['farmer_id'])
     
@@ -682,7 +644,7 @@ def farmer_images():
     selected_device = request.args.get("device_id", "")
     
     if selected_device:
-        records = load_records(device_id=selected_device)
+        records = load_records(farmer_id=user['farmer_id'], device_id=selected_device)
     else:
         records = load_records(farmer_id=user['farmer_id'])
     
@@ -704,18 +666,24 @@ from dateutil import parser as date_parser
 # Replace the api_analysis_data function
 @app.route("/api/analysis_data")
 def api_analysis_data():
+    user = current_user()
+    if not user:
+        return {"error": "unauthorized"}, 401
     farmer_id = request.args.get("farmer_id")
-    days = int(request.args.get("days", 7))
+    if user["role"] == "farmer":
+        if farmer_id and farmer_id != user["farmer_id"]:
+            return {"error": "forbidden"}, 403
+        farmer_id = user["farmer_id"]
+    if not farmer_id:
+        return {"error": "farmer_id required"}, 400
+    try:
+        days = max(1, min(366, int(request.args.get("days", 7))))
+    except ValueError:
+        return {"error": "invalid days"}, 400
 
     # Fetch records from Supabase
     try:
-        db = supabase.table("insect_records") \
-            .select("*") \
-            .eq("farmer_id", farmer_id) \
-            .order("timestamp", desc=False) \
-            .execute()
-        
-        records = db.data or []
+        records = list(reversed(load_records(farmer_id=farmer_id)))
     except Exception as e:
         print(f"Error fetching analysis data: {e}")
         return jsonify({
@@ -853,6 +821,11 @@ def api_analysis_data():
 
 @app.route("/debug/analysis/<farmer_id>")
 def debug_analysis(farmer_id):
+    user = current_user()
+    if not user:
+        return {"error": "unauthorized"}, 401
+    if user["role"] != "admin" and user["farmer_id"] != farmer_id:
+        return {"error": "forbidden"}, 403
     records = load_records(farmer_id=farmer_id)
     
     debug_data = {
@@ -905,7 +878,7 @@ def upload_result():
             if not image_url:
                 return {"error": "image upload failed"}, 500
         except Exception as e:
-            return {"error": "image upload failed", "detail": str(e)}, 500
+            return {"error": "image upload failed"}, 500
     
     # Store detections as JSON
     append_record(timestamp, farmer_id, detections, image_url, device_id=device_id)
@@ -925,7 +898,9 @@ def debug_records(farmer_id):
     user = current_user()
     if not user:
         return {"error": "unauthorized"}, 401
-    
+    if user["role"] != "admin" and user["farmer_id"] != farmer_id:
+        return {"error": "forbidden"}, 403
+
     records = load_records(farmer_id=farmer_id)
     
     # Show first 5 records with parsed detections
@@ -960,4 +935,4 @@ def health():
     return {"ok": True}
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)
