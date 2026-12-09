@@ -49,7 +49,8 @@ app = Flask(__name__)
 app.secret_key = os.environ["FLASK_SECRET_KEY"]
 if len(app.secret_key) < 32:
     raise RuntimeError("FLASK_SECRET_KEY is too short")
-app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
+app.config.update(SESSION_COOKIE_NAME="jpglobal_pest_session_v1",
+                  SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
                   SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
 
 @app.context_processor
@@ -63,7 +64,11 @@ def verify_csrf():
     if request.method == "POST" and request.endpoint != "upload_result":
         expected = session.get("csrf_token", "")
         actual = request.form.get("csrf_token", "")
-        if not expected or not hmac.compare_digest(expected, actual):
+        if not expected or not hmac.compare_digest(expected.encode("utf-8"), actual.encode("utf-8")):
+            if request.endpoint == "login":
+                session.clear()
+                flash("Your login session expired. Please sign in again.", "info")
+                return redirect(url_for("login"), code=303)
             abort(400)
 
 @app.after_request
