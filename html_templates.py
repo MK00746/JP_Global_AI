@@ -1195,6 +1195,7 @@ LOGIN_HTML = """
             {% endwith %}
             
             <form method="POST">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="form-group">
                     <label>Username</label>
                     <input type="text" name="username" required>
@@ -1412,9 +1413,17 @@ ADMIN_DEVICES_HTML = """
             {% endif %}
         {% endwith %}
         
+        {% if new_device_key %}
+        <div class="form-container">
+            <h2 class="chart-title">New device key — copy now</h2>
+            <p>This key is shown only once. Store it securely on the device.</p>
+            <input type="text" readonly value="{{ new_device_key }}" style="width:100%;" onclick="this.select()">
+        </div>
+        {% endif %}
         <div class="form-container">
             <h2 class="chart-title"><i class="fas fa-plus-circle"></i> Create New Device</h2>
             <form method="POST" action="/admin/create_device">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="form-grid">
                     <div class="form-group">
                         <label>Device Name</label>
@@ -1462,16 +1471,12 @@ ADMIN_DEVICES_HTML = """
                         </td>
                         <td>{{ device[3] }}</td>
                         <td>
-                            <!-- clickable truncated key that copies full key to clipboard -->
-                            <code style="font-size: 12px; color: #409cff; cursor: pointer;"
-                                  onclick="copyDeviceKey(this)"
-                                  data-key="{{ device[2] }}">
-                                {{ device[2][:36] }}... <i class="fas fa-copy" style="margin-left:6px; font-size:11px;"></i>
-                            </code>
+                            <span>Stored securely (not recoverable)</span>
                         </td>
                         <td>{{ device[4] }}</td>
                         <td>
                             <form method="POST" action="/admin/regenerate_key" style="display: inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                                 <input type="hidden" name="device_id" value="{{ device[0] }}">
                                 <button type="submit" class="btn btn-secondary" style="padding: 6px 14px; font-size: 12px;">
                                     <i class="fas fa-sync"></i> Regenerate Key
@@ -1796,6 +1801,7 @@ ADMIN_IMAGES_HTML = """
             
             {% if available_images and available_images|length > 0 %}
             <form method="POST" action="/admin/create_record_for_image">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="form-grid">
                     <div class="form-group" style="grid-column: 1 / -1;">
                         <label>Select Image</label>
@@ -1940,6 +1946,7 @@ ADMIN_USERS_HTML = """
         <div class="form-container">
             <h2 class="chart-title"><i class="fas fa-user-plus"></i> Create New Farmer Account</h2>
             <form method="POST" action="/admin/create_farmer">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="form-grid">
                     <div class="form-group">
                         <label>Username</label>
